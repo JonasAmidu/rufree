@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import SettingsInfoCard from '../components/profile/SettingsInfoCard';
 import SettingsRow from '../components/profile/SettingsRow';
 import SettingsSection from '../components/profile/SettingsSection';
@@ -64,6 +64,7 @@ const buildDetailCard = (key) => {
 };
 
 const SettingsScreen = ({
+  onClose,
   onHelp,
   onContactUs,
   onTerms,
@@ -85,12 +86,11 @@ const SettingsScreen = ({
   return (
     <ScrollView contentContainerStyle={styles.content} style={styles.screen}>
       <View style={styles.header}>
+        {onClose && <Pressable accessibilityRole="button" onPress={onClose} style={styles.back}>
+          <Text style={styles.backLabel}>Back to profile</Text>
+        </Pressable>}
         <Text style={styles.eyebrow}>Settings</Text>
-        <Text style={styles.title}>Keep the account controls simple and human.</Text>
-        <Text style={styles.subtitle}>
-          This prototype should feel reassuring: support is easy to find, account actions are clear,
-          and legal surfaces have a visible home even before they are fully written.
-        </Text>
+        <Text style={styles.title}>Account and support</Text>
       </View>
 
       <SettingsInfoCard
@@ -185,6 +185,8 @@ const SettingsScreen = ({
 };
 
 const styles = StyleSheet.create({
+  back: { paddingVertical: 12, alignSelf: 'flex-start' },
+  backLabel: { color: '#0C4753', fontWeight: '700', fontSize: 16 },
   screen: {
     backgroundColor: '#F3F7F6',
     flex: 1

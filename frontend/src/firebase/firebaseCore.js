@@ -2,7 +2,11 @@ import { getApp, getApps, initializeApp } from '@firebase/app';
 import { getFirestore } from '@firebase/firestore';
 import { getStorage } from '@firebase/storage';
 
-const firebaseConfig = {
+const firebaseConfig = process.env.EXPO_PUBLIC_USE_EMULATORS === '1' ? {
+  apiKey: 'demo-rufree',
+  projectId: 'demo-rufree',
+  storageBucket: 'demo-rufree.appspot.com'
+} : {
   apiKey: 'AIzaSyBzPJ1lD10iSupQyq3Y_3DJMlxiGfWvvcw',
   authDomain: 'rufree-c16ed.firebaseapp.com',
   projectId: 'rufree-c16ed',

@@ -70,3 +70,20 @@ describe('ProfileScreen', () => {
     expect(getByText('Needs location')).toBeTruthy();
   });
 });
+
+it('opens account settings from Profile', () => {
+  const onSettings = jest.fn();
+  const screen = render(<ProfileScreen user={{ uid: 'host' }} onSettings={onSettings} />);
+  fireEvent.press(screen.getByRole('button', { name: 'Settings' }));
+  expect(onSettings).toHaveBeenCalledTimes(1);
+});
+
+it('counts open spontaneous plans and excludes full or cancelled plans from live availability', () => {
+  const upcoming = { creatorId: 'host', startTime: new Date(Date.now() + 3600000), guestLimit: 1 };
+  const screen = render(<ProfileScreen user={{ uid: 'host' }} activities={[
+    { ...upcoming, interestedUsers: ['g'] },
+    { ...upcoming, cancelledAt: new Date() },
+    { ...upcoming, isUrgent: true, startTime: new Date(Date.now() - 5000) }
+  ]} />);
+  expect(screen.getByText('1 plan open for guests.')).toBeVisible();
+});

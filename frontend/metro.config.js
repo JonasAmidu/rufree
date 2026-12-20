@@ -2,6 +2,9 @@ const path = require('path');
 const { getDefaultConfig } = require('expo/metro-config');
 
 const config = getDefaultConfig(__dirname);
+// Expo inlines the Firebase target. Keep emulator transforms out of release builds.
+const target = process.env.EXPO_PUBLIC_USE_EMULATORS === '1' ? 'emulator' : 'release';
+config.cacheVersion = `${config.cacheVersion || ''}-rufree-${target}`;
 const defaultResolveRequest = config.resolver.resolveRequest;
 const firebaseAppCjs = path.join(__dirname, 'node_modules', '@firebase', 'app', 'dist', 'index.cjs.js');
 

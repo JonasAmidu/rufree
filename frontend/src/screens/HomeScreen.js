@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  FlatList,
   Image,
   ImageBackground,
   Modal,
@@ -18,43 +19,44 @@ import * as Location from 'expo-location';
 import { Ionicons } from '@expo/vector-icons';
 import { signOut } from '@firebase/auth';
 import ActivityComposer from '../components/activity/ActivityComposer';
+import { buildCreateActivityPayload } from './CreateActivityScreen';
 import EditProfileScreen from './EditProfileScreen';
-import { collection, doc, limit, onSnapshot, query, serverTimestamp, setDoc } from '@firebase/firestore';
+import { doc, serverTimestamp, setDoc } from '@firebase/firestore';
 import { auth, db } from '../firebase/config';
 import {
   calculateDistanceKm,
   createActivity,
   enrichActivities,
   filterActivities,
+  guestLimitFor,
   joinActivity,
   leaveActivity,
   likeActivity,
-  subscribeToActivities,
   unlikeActivity
 } from '../utils/activityFeed';
 import { toPublicLocation } from '../utils/privacy';
 import { blockUser, reportTarget } from '../utils/safetyActions';
-import { ensureActivityConversation } from '../utils/messaging';
+import usePlanTime from '../utils/usePlanTime';
 
 const RADIUS_OPTIONS = [2, 5, 10, 25];
 const mapVisual = require('../../assets/nearby-map-visual.png');
 
-const ACTIVITY_EMOJIS = {
-  coffee: '☕',
-  walk: '🚶',
-  running: '🏃',
-  gym: '🏋️',
-  hike: '🥾',
-  brunch: '🥐',
-  dinner: '🍽️',
-  live: '🎵',
-  football: '⚽',
-  tennis: '🎾',
-  board: '🎲',
-  cinema: '🎬',
-  gaming: '🎮',
-  study: '📚',
-  co: '💻'
+const ACTIVITY_ICONS = {
+  coffee: 'cafe',
+  walk: 'walk',
+  running: 'walk',
+  gym: 'barbell',
+  hik: 'trail-sign',
+  brunch: 'restaurant',
+  dinner: 'restaurant',
+  music: 'musical-notes',
+  football: 'football',
+  tennis: 'tennisball',
+  board: 'dice',
+  cinema: 'film',
+  gaming: 'game-controller',
+  study: 'school',
+  'co-working': 'laptop'
 };
 
 const formatDate = (value) => {
@@ -74,10 +76,10 @@ const formatDate = (value) => {
   return Number.isNaN(parsed.getTime()) ? 'Pick a time' : parsed.toLocaleString();
 };
 
-const getActivityEmoji = (label = '') => {
+const getActivityIcon = (label = '') => {
   const normalized = label.toLowerCase();
-  const entry = Object.entries(ACTIVITY_EMOJIS).find(([key]) => normalized.includes(key));
-  return entry ? entry[1] : '✨';
+  const entry = Object.entries(ACTIVITY_ICONS).find(([key]) => normalized.includes(key));
+  return entry ? entry[1] : 'people';
 };
 
 const clamp = (value, min, max) => Math.min(Math.max(value, min), max);
@@ -108,21 +110,21 @@ const projectPointToMap = (origin, location, radiusKm) => {
   };
 };
 
-const HomeScreen = ({ user, userProfile }) => {
-  const [activities, setActivities] = useState([]);
-  const [allUsers, setAllUsers] = useState([]);
-  const [userLikes, setUserLikes] = useState(new Set());
-  const [userJoinedActivities, setUserJoinedActivities] = useState(new Set());
+const HomeScreen = ({ user, userProfile, activities, allUsers, feedStatus, onRetryFeed, onOpenThread }) => {
+  const [joinedPlan, setJoinedPlan] = useState(null);
+  const [lostPlan, setLostPlan] = useState(null);
+  const [hiddenUsers, setHiddenUsers] = useState(new Set());
+  const [participation, setParticipation] = useState({});
   const [radiusKm, setRadiusKm] = useState(10);
   const [searchText, setSearchText] = useState('');
   const [onlyAvailableNow, setOnlyAvailableNow] = useState(true);
   const [onlyMatchingInterests, setOnlyMatchingInterests] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [activitiesReady, setActivitiesReady] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [availabilitySaving, setAvailabilitySaving] = useState(false);
   const [isFreeNow, setIsFreeNow] = useState(false);
+  const [posting, setPosting] = useState(false);
+  const [postNotice, setPostNotice] = useState('');
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showEditProfileModal, setShowEditProfileModal] = useState(false);
   const [locationMessage, setLocationMessage] = useState('Checking your nearby radius...');
@@ -148,7 +150,7 @@ const HomeScreen = ({ user, userProfile }) => {
     }
 
     return allUsers
-      .filter((person) => person.uid && person.uid !== user.uid)
+      .filter((person) => person.uid && person.uid !== user.uid && !hiddenUsers.has(person.uid))
       .map((person) => {
         const distanceKm = calculateDistanceKm(userLocation, person.location);
         const freeUntil = person.availability?.freeUntil?.toDate
@@ -186,7 +188,7 @@ const HomeScreen = ({ user, userProfile }) => {
 
         return left.distanceKm - right.distanceKm;
       });
-  }, [allUsers, favoriteActivities, radiusKm, user.uid, userLocation]);
+  }, [allUsers, hiddenUsers, favoriteActivities, radiusKm, user.uid, userLocation]);
 
   const nearbyUsersById = useMemo(
     () =>
@@ -197,14 +199,16 @@ const HomeScreen = ({ user, userProfile }) => {
     [allUsers]
   );
 
+  const now = usePlanTime();
   const enrichedActivities = useMemo(
     () =>
       enrichActivities(activities, {
+        now,
         currentLocation: userLocation,
         favoriteActivities,
         nearbyUsersById
       }),
-    [activities, userLocation, favoriteActivities, nearbyUsersById]
+    [activities, userLocation, favoriteActivities, nearbyUsersById, now]
   );
 
   const visibleActivities = useMemo(
@@ -214,11 +218,23 @@ const HomeScreen = ({ user, userProfile }) => {
         searchText,
         onlyMatching: onlyMatchingInterests,
         onlyAvailableNow
-      }),
-    [enrichedActivities, radiusKm, searchText, onlyMatchingInterests, onlyAvailableNow]
+      }).filter(activity => activity.id !== lostPlan?.id),
+    [enrichedActivities, radiusKm, searchText, onlyMatchingInterests, onlyAvailableNow, lostPlan]
   );
 
-  const availableNowCount = visibleActivities.filter((activity) => activity.availableNow).length;
+  useEffect(() => {
+    if (!lostPlan) return;
+    const latest = activities.find(plan => plan.id === lostPlan.id);
+    if (!lostPlan.cancelled && latest && latest.interestedUsers !== lostPlan.interestedUsers &&
+        latest.interestedUsers?.length < guestLimitFor(latest)) {
+      setLostPlan(null);
+      return;
+    }
+    const timer = setTimeout(() => setLostPlan(null), 6000);
+    return () => clearTimeout(timer);
+  }, [activities, lostPlan]);
+
+  const availableNowCount = visibleActivities.filter((activity) => activity.availableNow && activity.interestedUsers.length < guestLimitFor(activity)).length;
   const mapPins = useMemo(() => {
     if (!userLocation) {
       return [];
@@ -257,7 +273,7 @@ const HomeScreen = ({ user, userProfile }) => {
           top: point.top,
           left: point.left,
           tone: 'activity',
-          glyph: getActivityEmoji(activity.activity)
+          glyph: getActivityIcon(activity.activity)
         };
       })
       .filter(Boolean);
@@ -305,75 +321,8 @@ const HomeScreen = ({ user, userProfile }) => {
   };
 
   useEffect(() => {
-    const unsubscribeActivities = subscribeToActivities(
-      db,
-      (fetchedActivities) => {
-        setActivities(fetchedActivities);
-
-        const liked = new Set();
-        const joined = new Set();
-
-        fetchedActivities.forEach((activity) => {
-          if (Array.isArray(activity.likedBy) && activity.likedBy.includes(user.uid)) {
-            liked.add(activity.id);
-          }
-
-          if (Array.isArray(activity.interestedUsers) && activity.interestedUsers.includes(user.uid)) {
-            joined.add(activity.id);
-          }
-        });
-
-        setUserLikes(liked);
-        setUserJoinedActivities(joined);
-        setActivitiesReady(true);
-      },
-      (error) => {
-        console.error('Activity subscription error', error);
-        setActivitiesReady(true);
-        Alert.alert('Live feed failed', 'We could not subscribe to activities right now.');
-      }
-    );
-
-    const unsubscribeUsers = onSnapshot(
-      query(collection(db, 'users'), limit(100)),
-      (snapshot) => {
-        const users = snapshot.docs.map((item) => ({
-          id: item.id,
-          ...item.data()
-        }));
-
-        setAllUsers(users);
-      },
-      (error) => {
-        console.error('Users subscription error', error);
-      }
-    );
-
-    return () => {
-      unsubscribeActivities();
-      unsubscribeUsers();
-    };
+    requestLocation();
   }, [user.uid]);
-
-  const loadHomeData = async ({ silent = false } = {}) => {
-    if (!silent) {
-      setLoading(true);
-    }
-
-    try {
-      await requestLocation();
-    } catch (error) {
-      console.error('Home load error', error);
-      Alert.alert('Home load failed', 'We could not load nearby activity data right now.');
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  };
-
-  useEffect(() => {
-    loadHomeData();
-  }, []);
 
   useEffect(() => {
     if (userLocation) {
@@ -383,7 +332,7 @@ const HomeScreen = ({ user, userProfile }) => {
 
   const handleRefresh = () => {
     setRefreshing(true);
-    loadHomeData({ silent: true });
+    requestLocation().finally(() => setRefreshing(false));
   };
 
   const handleSignOut = async () => {
@@ -427,117 +376,59 @@ const HomeScreen = ({ user, userProfile }) => {
     }
   };
 
-  const handleCreatePost = async (values) => {
-    try {
-      await createActivity(db, {
-        activity: values.activity.trim(),
-        location: {
-          name: values.locationName.trim(),
-          ...(toPublicLocation(userLocation || userProfile?.location) || {})
-        },
-        startTime: values.startTime || new Date(),
-        availableUntil: values.isUrgent ? new Date(Date.now() + 60 * 60 * 1000) : null,
-        isUrgent: values.isUrgent,
-        createdAt: serverTimestamp(),
-        creatorId: user.uid,
-        creatorName: userProfile?.displayName || user.email?.split('@')[0] || 'RuFree User',
-        creatorPhotoUrl: userProfile?.photoUrl || '',
-        tags: [...new Set([values.activity.trim(), ...favoriteActivities])]
-      });
+  const openComposer = () => {
+    setPostNotice('');
+    setShowCreateModal(true);
+  };
 
+  const handleCreatePost = async (values) => {
+    setPosting(true);
+    setPostNotice('');
+    try {
+      await createActivity(db, buildCreateActivityPayload(values, {
+        currentLocation: userLocation, creatorProfile: userProfile, user
+      }));
       setShowCreateModal(false);
-      Alert.alert('Activity posted', 'Your nearby activity is now live.');
-    } catch (error) {
-      console.error('Create activity error', error);
-      Alert.alert('Post failed', error.message || 'Please try again.');
+      setPostNotice('Activity posted');
+    } catch {
+      setPostNotice('Could not post activity. Please try again.');
+    } finally {
+      setPosting(false);
     }
   };
 
-  const handleLike = async (activityId) => {
-    const alreadyLiked = userLikes.has(activityId);
-
+  const handleLike = async (activity) => {
     try {
-      if (alreadyLiked) {
-        await unlikeActivity(db, activityId, user.uid);
-        setUserLikes((current) => {
-          const next = new Set(current);
-          next.delete(activityId);
-          return next;
-        });
-      } else {
-        await likeActivity(db, activityId, user.uid);
-        setUserLikes((current) => {
-          const next = new Set(current);
-          next.add(activityId);
-          return next;
-        });
-      }
-
-      setActivities((current) =>
-        current.map((activity) =>
-          activity.id === activityId
-            ? {
-                ...activity,
-                likedBy: alreadyLiked
-                  ? (activity.likedBy || []).filter((id) => id !== user.uid)
-                  : [...(activity.likedBy || []), user.uid],
-                likesCount: alreadyLiked
-                  ? Math.max((activity.likesCount || 1) - 1, 0)
-                  : (activity.likesCount || 0) + 1
-              }
-            : activity
-        )
-      );
+      const toggle = activity.likedBy.includes(user.uid) ? unlikeActivity : likeActivity;
+      await toggle(db, activity.id, user.uid);
     } catch (error) {
-      console.error('Like toggle error', error);
       Alert.alert('Reaction failed', 'We could not update that activity right now.');
     }
   };
 
   const handleJoin = async (activity) => {
-    const activityId = activity.id;
-    const alreadyJoined = userJoinedActivities.has(activityId);
-
+    const leaving = activity.interestedUsers.includes(user.uid);
+    const setStatus = status => setParticipation(current => ({ ...current, [activity.id]: status }));
+    setStatus({ pending: leaving ? 'Leaving…' : 'Joining…' });
     try {
-      if (alreadyJoined) {
-        await leaveActivity(db, activityId, user.uid);
-        setUserJoinedActivities((current) => {
-          const next = new Set(current);
-          next.delete(activityId);
-          return next;
-        });
+      if (leaving) {
+        await leaveActivity(db, activity.id, user.uid);
       } else {
-        await joinActivity(db, activityId, user.uid);
-        await ensureActivityConversation(db, {
-          activity,
-          user,
-          userProfile
-        });
-        setUserJoinedActivities((current) => {
-          const next = new Set(current);
-          next.add(activityId);
-          return next;
+        const conversationId = await joinActivity(db, activity.id, user.uid, userProfile);
+        setJoinedPlan({
+          conversationId, guestId: user.uid, activityId: activity.id,
+          name: activity.creatorName || 'RuFree host', activity: activity.activity,
+          location: activity.location?.name, startTime: activity.startTime
         });
       }
-
-      setActivities((current) =>
-        current.map((activity) =>
-          activity.id === activityId
-            ? {
-                ...activity,
-                interestedUsers: alreadyJoined
-                  ? (activity.interestedUsers || []).filter((id) => id !== user.uid)
-                  : [...(activity.interestedUsers || []), user.uid],
-                interestedCount: alreadyJoined
-                  ? Math.max((activity.interestedCount || 1) - 1, 0)
-                  : (activity.interestedCount || 0) + 1
-              }
-            : activity
-        )
-      );
+      setStatus(null);
     } catch (error) {
-      console.error('Join toggle error', error);
-      Alert.alert('Join failed', 'We could not update your participation right now.');
+      if (error.code === 'plan/full' || error.code === 'plan/cancelled') {
+        setLostPlan({ ...activity, cancelled: error.code === 'plan/cancelled' });
+        setStatus(null);
+      } else {
+        setStatus({ error: 'Couldn’t update your place. Please try again.' });
+      }
     }
   };
 
@@ -577,7 +468,7 @@ const HomeScreen = ({ user, userProfile }) => {
         ownerId: user.uid,
         blockedUserId: person.uid
       });
-      setAllUsers((current) => current.filter((item) => item.uid !== person.uid));
+      setHiddenUsers(current => new Set(current).add(person.uid));
       Alert.alert('Profile blocked', `${person.displayName || 'This profile'} will be hidden from your nearby list.`);
     } catch (error) {
       console.error('Block user error', error);
@@ -622,30 +513,22 @@ const HomeScreen = ({ user, userProfile }) => {
   );
 
   const renderActivityCard = (activity) => {
-    const isLiked = userLikes.has(activity.id);
-    const isJoined = userJoinedActivities.has(activity.id);
-    const interestedCount =
-      typeof activity.interestedCount === 'number'
-        ? activity.interestedCount
-        : Array.isArray(activity.interestedUsers)
-          ? activity.interestedUsers.length
-          : 0;
-    const participantPreview = (activity.interestedUsers || [])
-      .map((participantId) => {
-        if (participantId === user.uid) {
-          return 'You';
-        }
-
-        return allUsers.find((person) => person.uid === participantId)?.displayName || null;
-      })
-      .filter(Boolean)
-      .slice(0, 3);
+    const isLiked = activity.likedBy.includes(user.uid);
+    const isJoined = activity.interestedUsers.includes(user.uid);
+    const isHost = activity.creatorId === user.uid;
+    const status = participation[activity.id];
+    const remaining = Math.max(0, guestLimitFor(activity) - activity.interestedUsers.length);
+    const disabled = Boolean(status?.pending) || isHost;
+    const label = isHost ? 'Hosting' : isJoined ? 'Leave plan' : 'Join now';
+    const participantPreview = activity.interestedUsers.slice(0, 3).map(id => ({
+      id, name: id === user.uid ? 'You' : nearbyUsersById[id]?.displayName || 'Guest'
+    }));
 
     return (
       <View key={activity.id} style={[styles.activityCard, activity.isUrgent && styles.activityCardUrgent]}>
         <View style={styles.activityTopRow}>
           <View style={styles.activityEmojiWrap}>
-            <Text style={styles.activityEmoji}>{getActivityEmoji(activity.activity)}</Text>
+            <Ionicons name={getActivityIcon(activity.activity)} color="#0D5255" size={26} />
           </View>
           <View style={styles.activityTopCopy}>
             <View style={styles.activityTitleRow}>
@@ -666,12 +549,14 @@ const HomeScreen = ({ user, userProfile }) => {
                 <Text style={styles.activityVisualPillText}>{formatDate(activity.startTime)}</Text>
               </View>
             </View>
-            <Text style={styles.activityMeta} numberOfLines={1}>
+            <Text style={styles.activityMeta}>
               {activity.location?.name || 'Location coming soon'} by {activity.creatorName || 'RuFree user'}
             </Text>
           </View>
         </View>
 
+        {!!activity.skillLevel && <Text style={styles.participationText}>{activity.skillLevel}</Text>}
+        {!!activity.details && <Text style={styles.activityMeta}>{activity.details}</Text>}
         {activity.interestMatches.length > 0 && (
           <View style={styles.interestMatchRow}>
             {activity.interestMatches.slice(0, 3).map((interest) => (
@@ -684,16 +569,18 @@ const HomeScreen = ({ user, userProfile }) => {
 
         <View style={styles.activityActionRow}>
           <TouchableOpacity
-            style={[styles.joinButton, isJoined && styles.joinButtonActive]}
+            accessibilityRole="button"
+            disabled={disabled}
+            style={[styles.joinButton, isJoined && styles.joinButtonActive, disabled && styles.joinButtonDisabled]}
             onPress={() => handleJoin(activity)}
           >
             <Text style={[styles.joinButtonText, isJoined && styles.joinButtonTextActive]}>
-              {isJoined ? 'Joined' : 'Join now'}
+              {status?.pending || label}
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={[styles.likeButton, isLiked && styles.likeButtonActive]}
-            onPress={() => handleLike(activity.id)}
+            onPress={() => handleLike(activity)}
           >
             <Text style={styles.likeButtonText}>
               {isLiked ? '♥' : '♡'} {activity.likesCount || 0}
@@ -701,25 +588,31 @@ const HomeScreen = ({ user, userProfile }) => {
           </TouchableOpacity>
         </View>
 
-        <View style={styles.participationRow}>
-          <View style={styles.participantStack}>
-            {[0, 1, 2].map((index) => (
-              <View key={index} style={[styles.participantDot, { marginLeft: index === 0 ? 0 : -8 }]}>
-                <Text style={styles.participantDotText}>
-                  {(participantPreview[index] || activity.creatorName || 'R').charAt(0).toUpperCase()}
-                </Text>
-              </View>
-            ))}
-          </View>
-          <Text style={styles.participationText}>
-            {interestedCount > 0
-              ? `${interestedCount} joining now`
-              : 'Be the first to join this activity'}
+        {status?.error && (
+          <Text accessibilityRole="alert" style={styles.activityMeta}>
+            {status.error}
           </Text>
-          {participantPreview.length > 0 ? (
-            <Text style={styles.participationNames}>{participantPreview.join(' • ')}</Text>
-          ) : null}
+        )}
+        <View style={styles.participationRow}>
+          {participantPreview.length > 0 && (
+            <View style={styles.participantStack}>
+              {participantPreview.map(({ id, name }, index) => (
+                <View key={id} style={[styles.participantDot, { marginLeft: index === 0 ? 0 : -8 }]}>
+                  <Text style={styles.participantDotText}>{name.charAt(0).toUpperCase()}</Text>
+                </View>
+              ))}
+            </View>
+          )}
+          <Text style={styles.participationText}>
+            {activity.guestLimit == null
+              ? 'Open to guests' : remaining + (remaining === 1 ? ' place left' : ' places left')}
+          </Text>
         </View>
+        {participantPreview.length > 0 && (
+          <Text style={styles.participationNames}>
+            {activity.interestedUsers.length} joined · {participantPreview.map(p => p.name).join(' • ')}
+          </Text>
+        )}
         <TouchableOpacity style={styles.reportActivityButton} onPress={() => handleReportActivity(activity)}>
           <Text style={styles.reportActivityButtonText}>Report activity</Text>
         </TouchableOpacity>
@@ -727,233 +620,284 @@ const HomeScreen = ({ user, userProfile }) => {
     );
   };
 
-  if (loading || !activitiesReady) {
-    return (
-      <View style={styles.loaderScreen}>
-        <ActivityIndicator size="large" color="#17D6C5" />
-        <Text style={styles.loaderText}>Finding people near you right now…</Text>
+  const header = (
+    <>
+      <View style={styles.hero}>
+        <View style={styles.heroHeaderRow}>
+          <View style={styles.heroBrand}>
+            <Text style={styles.heroTitle}>RU FREE?</Text>
+            <Text style={styles.heroSubtitle}>Meet nearby, right now.</Text>
+          </View>
+          <TouchableOpacity style={styles.signOutPill} onPress={handleSignOut} disabled={signingOut}>
+            <Ionicons color="#D7EEF0" name={signingOut ? 'sync' : 'log-out-outline'} size={18} />
+          </TouchableOpacity>
+        </View>
+
+        <TouchableOpacity
+          activeOpacity={0.88}
+          disabled={availabilitySaving}
+          onPress={handleToggleAvailability}
+          style={[styles.availabilityCard, isFreeNow && styles.availabilityCardActive]}
+        >
+          <View style={[styles.availabilityIcon, isFreeNow && styles.availabilityIconActive]}>
+            <Ionicons
+              color={isFreeNow ? '#062126' : '#A9FFF5'}
+              name={isFreeNow ? 'radio-button-on' : 'radio-button-off'}
+              size={22}
+            />
+          </View>
+          <View style={styles.availabilityCopy}>
+            <Text style={[styles.availabilityTitle, isFreeNow && styles.availabilityTitleActive]}>
+              {isFreeNow ? "You're free now" : "I'm free now"}
+            </Text>
+            <Text style={[styles.availabilitySubtitle, isFreeNow && styles.availabilitySubtitleActive]}>
+              {isFreeNow ? 'Visible nearby for 1 hour' : 'Go live so nearby people can find you'}
+            </Text>
+          </View>
+          <Ionicons color={isFreeNow ? '#062126' : '#A9FFF5'} name="chevron-forward" size={20} />
+        </TouchableOpacity>
+
+        <View style={styles.mapCardHero}>
+          <ImageBackground source={mapVisual} resizeMode="cover" style={styles.mapSurface} imageStyle={styles.mapVisualImage}>
+            <View style={styles.mapScrim} />
+            <View style={styles.mapRingOuter} />
+            <View style={styles.mapRingMiddle} />
+            <View style={styles.mapRingInner} />
+
+            {mapPins.map((pin) => (
+              <View
+                key={pin.id}
+                style={[
+                  styles.mapPin,
+                  pin.tone === 'activity' ? styles.mapPinActivity : styles.mapPinPerson,
+                  {
+                    top: `${pin.top}%`,
+                    left: `${pin.left}%`
+                  }
+                ]}
+              >
+                {pin.tone === 'activity'
+                  ? <Ionicons name={pin.glyph} color="#10212A" size={16} />
+                  : <Text style={styles.mapPinText}>{pin.glyph}</Text>}
+              </View>
+            ))}
+
+            <View style={styles.mapCenterMarker}>
+              <View style={styles.mapCenterPulse} />
+              <View style={styles.mapCenterDot} />
+            </View>
+
+            {!userLocation && (
+              <View style={styles.mapPermissionCard}>
+                <Ionicons color="#FFFFFF" name="location" size={26} />
+                <Text style={styles.mapPermissionTitle}>Share location</Text>
+                <TouchableOpacity style={styles.mapPermissionButton} onPress={requestLocation}>
+                  <Text style={styles.mapPermissionButtonText}>Pin me</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </ImageBackground>
+
+          <View style={styles.mapHudRow}>
+            <View style={styles.mapHudPill}>
+              <Text style={styles.mapHudValue}>{availableNowCount}</Text>
+              <Text style={styles.mapHudLabel}>now</Text>
+            </View>
+            <View style={styles.mapHudPill}>
+              <Text style={styles.mapHudValue}>{nearbyUsers.length}</Text>
+              <Text style={styles.mapHudLabel}>people</Text>
+            </View>
+            <View style={styles.mapHudPill}>
+              <Text style={styles.mapHudValue}>{radiusKm}</Text>
+              <Text style={styles.mapHudLabel}>km</Text>
+            </View>
+          </View>
+        </View>
       </View>
-    );
-  }
+
+      <View style={styles.discoveryCard}>
+        <View style={styles.discoveryHeader}>
+          <View>
+            <Text style={styles.sectionEyebrow}>Filters</Text>
+            <Text style={styles.sectionTitle}>Tune the map</Text>
+          </View>
+          <TouchableOpacity style={styles.createButtonInline} onPress={openComposer}>
+            <Ionicons color="#FFFFFF" name="add" size={20} />
+          </TouchableOpacity>
+        </View>
+
+        <Text style={styles.locationStatus}>{locationMessage}</Text>
+
+        <TextInput
+          value={searchText}
+          onChangeText={setSearchText}
+          placeholder="Search coffee, tennis, dinner, walks..."
+          placeholderTextColor="#6A7A84"
+          style={styles.searchInput}
+        />
+
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.radiusRow}>
+          {RADIUS_OPTIONS.map((option) => (
+            <TouchableOpacity
+              key={option}
+              style={[styles.radiusChip, radiusKm === option && styles.radiusChipActive]}
+              onPress={() => setRadiusKm(option)}
+            >
+              <Text style={[styles.radiusChipText, radiusKm === option && styles.radiusChipTextActive]}>
+                {option} km
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+
+        <View style={styles.toggleRow}>
+          <View style={styles.toggleCard}>
+            <Text style={styles.toggleTitle}>Now</Text>
+            <Switch value={onlyAvailableNow} onValueChange={setOnlyAvailableNow} />
+          </View>
+          <View style={styles.toggleCard}>
+            <Text style={styles.toggleTitle}>Match</Text>
+            <Switch value={onlyMatchingInterests} onValueChange={setOnlyMatchingInterests} />
+          </View>
+        </View>
+      </View>
+
+      <View style={styles.profileStrip}>
+        {userProfile?.photoUrl ? (
+          <Image source={{ uri: userProfile.photoUrl }} style={styles.profileStripImage} />
+        ) : (
+          <View style={[styles.profileStripImage, styles.nearbyAvatarFallback]}>
+            <Text style={styles.nearbyInitial}>
+              {(userProfile?.displayName || 'R').charAt(0).toUpperCase()}
+            </Text>
+          </View>
+        )}
+        <View style={styles.profileStripCopy}>
+          <View style={styles.profileStripHeader}>
+            <Text style={styles.profileStripName}>{userProfile?.displayName || 'RuFree User'}</Text>
+            <TouchableOpacity
+              style={styles.profileEditButton}
+              onPress={() => setShowEditProfileModal(true)}
+            >
+              <Text style={styles.profileEditButtonText}>Edit</Text>
+            </TouchableOpacity>
+          </View>
+          <Text style={styles.profileStripBio} numberOfLines={2}>
+            {userProfile?.bio || 'Complete your profile so people nearby can understand your vibe.'}
+          </Text>
+          <View style={styles.profileInterestRow}>
+            {favoriteActivities.slice(0, 4).map((activity) => (
+              <View key={activity} style={styles.profileInterestChip}>
+                <Text style={styles.profileInterestChipText}>{activity}</Text>
+              </View>
+            ))}
+          </View>
+        </View>
+      </View>
+
+      <View style={styles.sectionBlock}>
+        <Text style={styles.sectionEyebrow}>Available</Text>
+        <Text style={[styles.sectionTitle, styles.lightTitle]}>Nearby people</Text>
+        <FlatList
+          horizontal
+          data={nearbyUsers}
+          keyExtractor={person => person.uid}
+          renderItem={({ item }) => renderNearbyUser(item)}
+          initialNumToRender={4}
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={styles.nearbyRow}
+          ListEmptyComponent={
+            <View style={styles.emptyNearbyCard}>
+              <Text style={styles.emptyNearbyTitle}>No nearby profiles yet</Text>
+              <Text style={styles.emptyNearbyBody}>
+                Once more people nearby finish their profiles, they’ll show up here with shared interests and distance.
+              </Text>
+            </View>
+          }
+        />
+      </View>
+
+      <View style={styles.sectionBlock}>
+        <Text style={styles.sectionEyebrow}>Live activities</Text>
+        <Text style={[styles.sectionTitle, styles.lightTitle]}>Find activities near you</Text>
+      </View>
+    </>
+  );
 
   return (
     <View style={styles.screen}>
-      <ScrollView
+      <FlatList
+        data={feedStatus === 'ready' ? visibleActivities : []}
+        keyExtractor={activity => activity.id}
+        initialNumToRender={5}
+        windowSize={5}
         contentContainerStyle={styles.scrollContent}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefresh} />}
-      >
-        <View style={styles.hero}>
-          <View style={styles.heroHeaderRow}>
-            <View style={styles.heroBrand}>
-              <Text style={styles.heroTitle}>RU FREE?</Text>
-              <Text style={styles.heroSubtitle}>Meet nearby, right now.</Text>
-            </View>
-            <TouchableOpacity style={styles.signOutPill} onPress={handleSignOut} disabled={signingOut}>
-              <Ionicons color="#D7EEF0" name={signingOut ? 'sync' : 'log-out-outline'} size={18} />
-            </TouchableOpacity>
-          </View>
-
-          <TouchableOpacity
-            activeOpacity={0.88}
-            disabled={availabilitySaving}
-            onPress={handleToggleAvailability}
-            style={[styles.availabilityCard, isFreeNow && styles.availabilityCardActive]}
-          >
-            <View style={[styles.availabilityIcon, isFreeNow && styles.availabilityIconActive]}>
-              <Ionicons
-                color={isFreeNow ? '#062126' : '#A9FFF5'}
-                name={isFreeNow ? 'radio-button-on' : 'radio-button-off'}
-                size={22}
-              />
-            </View>
-            <View style={styles.availabilityCopy}>
-              <Text style={[styles.availabilityTitle, isFreeNow && styles.availabilityTitleActive]}>
-                {isFreeNow ? "You're free now" : "I'm free now"}
-              </Text>
-              <Text style={[styles.availabilitySubtitle, isFreeNow && styles.availabilitySubtitleActive]}>
-                {isFreeNow ? 'Visible nearby for 1 hour' : 'Go live so nearby people can find you'}
-              </Text>
-            </View>
-            <Ionicons color={isFreeNow ? '#062126' : '#A9FFF5'} name="chevron-forward" size={20} />
-          </TouchableOpacity>
-
-          <View style={styles.mapCardHero}>
-            <ImageBackground source={mapVisual} resizeMode="cover" style={styles.mapSurface} imageStyle={styles.mapVisualImage}>
-              <View style={styles.mapScrim} />
-              <View style={styles.mapRingOuter} />
-              <View style={styles.mapRingMiddle} />
-              <View style={styles.mapRingInner} />
-
-              {mapPins.map((pin) => (
-                <View
-                  key={pin.id}
-                  style={[
-                    styles.mapPin,
-                    pin.tone === 'activity' ? styles.mapPinActivity : styles.mapPinPerson,
-                    {
-                      top: `${pin.top}%`,
-                      left: `${pin.left}%`
-                    }
-                  ]}
-                >
-                  <Text style={styles.mapPinText}>{pin.glyph}</Text>
-                </View>
-              ))}
-
-              <View style={styles.mapCenterMarker}>
-                <View style={styles.mapCenterPulse} />
-                <View style={styles.mapCenterDot} />
-              </View>
-
-              {!userLocation && (
-                <View style={styles.mapPermissionCard}>
-                  <Ionicons color="#FFFFFF" name="location" size={26} />
-                  <Text style={styles.mapPermissionTitle}>Share location</Text>
-                  <TouchableOpacity style={styles.mapPermissionButton} onPress={() => loadHomeData({ silent: true })}>
-                    <Text style={styles.mapPermissionButtonText}>Pin me</Text>
-                  </TouchableOpacity>
-                </View>
-              )}
-            </ImageBackground>
-
-            <View style={styles.mapHudRow}>
-              <View style={styles.mapHudPill}>
-                <Text style={styles.mapHudValue}>{availableNowCount}</Text>
-                <Text style={styles.mapHudLabel}>now</Text>
-              </View>
-              <View style={styles.mapHudPill}>
-                <Text style={styles.mapHudValue}>{nearbyUsers.length}</Text>
-                <Text style={styles.mapHudLabel}>people</Text>
-              </View>
-              <View style={styles.mapHudPill}>
-                <Text style={styles.mapHudValue}>{radiusKm}</Text>
-                <Text style={styles.mapHudLabel}>km</Text>
-              </View>
-            </View>
-          </View>
-        </View>
-
-        <View style={styles.discoveryCard}>
-          <View style={styles.discoveryHeader}>
-            <View>
-              <Text style={styles.sectionEyebrow}>Filters</Text>
-              <Text style={styles.sectionTitle}>Tune the map</Text>
-            </View>
-            <TouchableOpacity style={styles.createButtonInline} onPress={() => setShowCreateModal(true)}>
-              <Ionicons color="#FFFFFF" name="add" size={20} />
-            </TouchableOpacity>
-          </View>
-
-          <Text style={styles.locationStatus}>{locationMessage}</Text>
-
-          <TextInput
-            value={searchText}
-            onChangeText={setSearchText}
-            placeholder="Search coffee, tennis, dinner, walks..."
-            placeholderTextColor="#6A7A84"
-            style={styles.searchInput}
-          />
-
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.radiusRow}>
-            {RADIUS_OPTIONS.map((option) => (
-              <TouchableOpacity
-                key={option}
-                style={[styles.radiusChip, radiusKm === option && styles.radiusChipActive]}
-                onPress={() => setRadiusKm(option)}
-              >
-                <Text style={[styles.radiusChipText, radiusKm === option && styles.radiusChipTextActive]}>
-                  {option} km
-                </Text>
+        ListHeaderComponent={header}
+        renderItem={({ item }) => (
+          <View style={styles.planRow}>{renderActivityCard(item)}</View>
+        )}
+        ListEmptyComponent={
+          <View style={styles.planRow}>
+            {feedStatus === 'loading' ? (
+              <ActivityIndicator accessibilityLabel="Loading plans" color="#17D6C5" />
+            ) : feedStatus === 'error' ? (
+              <TouchableOpacity accessibilityRole="button" onPress={onRetryFeed} style={styles.emptyFeedCard}>
+                <Text style={styles.emptyFeedTitle}>Couldn’t load plans. Tap to retry.</Text>
               </TouchableOpacity>
-            ))}
-          </ScrollView>
-
-          <View style={styles.toggleRow}>
-            <View style={styles.toggleCard}>
-              <Text style={styles.toggleTitle}>Now</Text>
-              <Switch value={onlyAvailableNow} onValueChange={setOnlyAvailableNow} />
-            </View>
-            <View style={styles.toggleCard}>
-              <Text style={styles.toggleTitle}>Match</Text>
-              <Switch value={onlyMatchingInterests} onValueChange={setOnlyMatchingInterests} />
-            </View>
-          </View>
-        </View>
-
-        <View style={styles.profileStrip}>
-          {userProfile?.photoUrl ? (
-            <Image source={{ uri: userProfile.photoUrl }} style={styles.profileStripImage} />
-          ) : (
-            <View style={[styles.profileStripImage, styles.nearbyAvatarFallback]}>
-              <Text style={styles.nearbyInitial}>
-                {(userProfile?.displayName || 'R').charAt(0).toUpperCase()}
-              </Text>
-            </View>
-          )}
-          <View style={styles.profileStripCopy}>
-            <View style={styles.profileStripHeader}>
-              <Text style={styles.profileStripName}>{userProfile?.displayName || 'RuFree User'}</Text>
-              <TouchableOpacity
-                style={styles.profileEditButton}
-                onPress={() => setShowEditProfileModal(true)}
-              >
-                <Text style={styles.profileEditButtonText}>Edit</Text>
-              </TouchableOpacity>
-            </View>
-            <Text style={styles.profileStripBio} numberOfLines={2}>
-              {userProfile?.bio || 'Complete your profile so people nearby can understand your vibe.'}
-            </Text>
-            <View style={styles.profileInterestRow}>
-              {favoriteActivities.slice(0, 4).map((activity) => (
-                <View key={activity} style={styles.profileInterestChip}>
-                  <Text style={styles.profileInterestChipText}>{activity}</Text>
-                </View>
-              ))}
-            </View>
-          </View>
-        </View>
-
-        <View style={styles.sectionBlock}>
-          <Text style={styles.sectionEyebrow}>Available</Text>
-          <Text style={styles.sectionTitle}>Nearby people</Text>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.nearbyRow}>
-            {nearbyUsers.length > 0 ? (
-              nearbyUsers.map(renderNearbyUser)
             ) : (
-              <View style={styles.emptyNearbyCard}>
-                <Text style={styles.emptyNearbyTitle}>No nearby profiles yet</Text>
-                <Text style={styles.emptyNearbyBody}>
-                  Once more people nearby finish their profiles, they’ll show up here with shared interests and distance.
+              <View style={styles.emptyFeedCard}>
+                <Text style={styles.emptyFeedTitle}>Nothing in this radius yet</Text>
+                <Text style={styles.emptyFeedBody}>
+                  Try widening your radius, turning off a filter, or posting the first activity nearby.
                 </Text>
+                <TouchableOpacity style={styles.emptyFeedButton} onPress={openComposer}>
+                  <Text style={styles.emptyFeedButtonText}>Create the first one</Text>
+                </TouchableOpacity>
               </View>
             )}
-          </ScrollView>
-        </View>
+          </View>
+        }
+      />
 
-        <View style={styles.sectionBlock}>
-          <Text style={styles.sectionEyebrow}>Live activities</Text>
-          <Text style={styles.sectionTitle}>Find activities near you</Text>
-          {visibleActivities.length > 0 ? (
-            visibleActivities.map(renderActivityCard)
-          ) : (
-            <View style={styles.emptyFeedCard}>
-              <Text style={styles.emptyFeedTitle}>Nothing in this radius yet</Text>
-              <Text style={styles.emptyFeedBody}>
-                Try widening your radius, turning off a filter, or posting the first activity nearby.
-              </Text>
-              <TouchableOpacity style={styles.emptyFeedButton} onPress={() => setShowCreateModal(true)}>
-                <Text style={styles.emptyFeedButtonText}>Create the first one</Text>
-              </TouchableOpacity>
-            </View>
-          )}
-        </View>
-      </ScrollView>
-
-      <TouchableOpacity style={styles.fab} onPress={() => setShowCreateModal(true)}>
+      {lostPlan ? (
+        <TouchableOpacity style={styles.postNotice} onPress={() => setLostPlan(null)}>
+          <Text accessibilityRole="alert" style={styles.participationText}>
+            {lostPlan.cancelled ? 'The host cancelled this plan.' : 'Someone took the last place.'}
+          </Text>
+        </TouchableOpacity>
+      ) : !showCreateModal && postNotice === 'Activity posted' && (
+        <TouchableOpacity style={styles.postNotice} onPress={() => setPostNotice('')}>
+          <Text accessibilityRole="alert" style={styles.participationText}>Activity posted</Text>
+        </TouchableOpacity>
+      )}
+      <TouchableOpacity accessibilityLabel="Create activity" accessibilityRole="button" style={styles.fab} onPress={openComposer}>
         <Text style={styles.fabText}>+</Text>
       </TouchableOpacity>
 
-      <Modal animationType="slide" transparent visible={showCreateModal}>
+      {joinedPlan && (
+        <Modal animationType="fade" transparent onRequestClose={() => setJoinedPlan(null)}>
+          <View style={styles.modalBackdrop}>
+            <View style={styles.modalCard}>
+              <Text style={styles.modalTitle}>You’re in!</Text>
+              <Text style={styles.modalSubtitle}>
+                {joinedPlan.activity} with {joinedPlan.name} · {joinedPlan.location}
+                {'\n'}{formatDate(joinedPlan.startTime)} · Saved in My Plans
+              </Text>
+              <View style={styles.confirmActions}>
+                <TouchableOpacity accessibilityRole="button" style={styles.joinButton}
+                  onPress={() => { setJoinedPlan(null); onOpenThread(joinedPlan); }}>
+                  <Text style={styles.joinButtonText}>Message host</Text>
+                </TouchableOpacity>
+                <TouchableOpacity accessibilityRole="button" style={styles.doneButton} onPress={() => setJoinedPlan(null)}>
+                  <Text style={styles.joinButtonText}>Done</Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+          </View>
+        </Modal>
+      )}
+      <Modal animationType="slide" transparent visible={showCreateModal} onRequestClose={() => setShowCreateModal(false)}>
         <View style={styles.modalBackdrop}>
           <ScrollView contentContainerStyle={styles.modalScrollContent}>
             <View style={styles.modalCard}>
@@ -964,6 +908,8 @@ const HomeScreen = ({ user, userProfile }) => {
 
               <ActivityComposer
                 onSubmit={handleCreatePost}
+                submitting={posting}
+                notice={postNotice}
                 onCancel={() => setShowCreateModal(false)}
               />
             </View>
@@ -990,17 +936,6 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingBottom: 120
-  },
-  loaderScreen: {
-    flex: 1,
-    backgroundColor: '#07141B',
-    justifyContent: 'center',
-    alignItems: 'center'
-  },
-  loaderText: {
-    color: '#BFEDEE',
-    marginTop: 14,
-    fontSize: 15
   },
   hero: {
     paddingTop: 54,
@@ -1138,6 +1073,9 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.9,
     marginBottom: 6
+  },
+  lightTitle: {
+    color: '#F5FBFC'
   },
   sectionTitle: {
     color: '#10212A',
@@ -1473,6 +1411,9 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700'
   },
+  planRow: {
+    paddingHorizontal: 16
+  },
   sectionBlock: {
     marginTop: 24,
     paddingHorizontal: 16
@@ -1628,9 +1569,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginRight: 12
   },
-  activityEmoji: {
-    fontSize: 24
-  },
   activityTopCopy: {
     flex: 1
   },
@@ -1713,6 +1651,9 @@ const styles = StyleSheet.create({
     paddingVertical: 14,
     alignItems: 'center',
     marginRight: 10
+  },
+  joinButtonDisabled: {
+    backgroundColor: '#DDEAE9'
   },
   joinButtonActive: {
     backgroundColor: '#083B44'
@@ -1817,6 +1758,10 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontWeight: '800'
   },
+  postNotice: {
+    position: 'absolute', bottom: 24, left: 16, backgroundColor: '#EAFBFA',
+    borderRadius: 16, padding: 16
+  },
   fab: {
     position: 'absolute',
     right: 20,
@@ -1843,6 +1788,8 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(3, 13, 19, 0.65)',
     justifyContent: 'flex-end'
   },
+  confirmActions: { flexDirection: 'row', alignItems: 'center', marginBottom: 16 },
+  doneButton: { padding: 16 },
   modalScrollContent: {
     flexGrow: 1,
     justifyContent: 'flex-end'
@@ -1867,4 +1814,4 @@ const styles = StyleSheet.create({
   },
 });
 
-export default HomeScreen;
+export default React.memo(HomeScreen);

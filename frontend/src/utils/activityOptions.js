@@ -25,3 +25,20 @@ export const isProfileComplete = (profile) => {
 
   return hasDisplayName && hasActivities;
 };
+
+export const buildActivityFields = (values, publicLocation) => ({
+  activity: values.activity,
+  guestLimit: values.guestLimit ?? 1,
+  skillLevel: values.skillLevel || '',
+  details: values.details || '',
+  isUrgent: values.isUrgent,
+  availableUntil: values.isUrgent ? new Date(Date.now() + 60 * 60 * 1000) : null,
+  location: {
+    name: values.locationName,
+    latitude: publicLocation?.latitude ?? null,
+    longitude: publicLocation?.longitude ?? null
+  },
+  startTime: values.startTime || new Date(),
+  tags: ACTIVITY_OPTIONS.map(option => option.toLowerCase())
+    .filter(tag => tag === values.activity.trim().toLowerCase())
+});

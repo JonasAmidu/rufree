@@ -32,14 +32,17 @@ const TIME_SHORTCUTS = [
 
 const padTime = (value) => String(value).padStart(2, '0');
 
-const formatDateInput = (date) =>
+export const formatDateInput = (date) =>
   `${date.getFullYear()}-${padTime(date.getMonth() + 1)}-${padTime(date.getDate())}`;
 
-const formatTimeInput = (date) => `${padTime(date.getHours())}:${padTime(date.getMinutes())}`;
+export const formatTimeInput = (date) => `${padTime(date.getHours())}:${padTime(date.getMinutes())}`;
 
 export const getDefaultActivityValues = () => ({
   activity: '',
   locationName: '',
+  guestLimit: '1',
+  skillLevel: '',
+  details: '',
   date: formatDateInput(new Date()),
   time: '',
   isUrgent: true
@@ -51,24 +54,23 @@ export const getInitialActivityValues = (initialValues = {}) => ({
 });
 
 export const buildStartTime = ({ date, time, isUrgent }) => {
-  if (isUrgent && !date && !time) {
-    return new Date();
-  }
-
-  if (!date || !time || time.toLowerCase() === 'now') {
-    return isUrgent ? new Date() : null;
-  }
+  if (isUrgent) return new Date();
+  if (!date || !time) return null;
 
   const candidate = new Date(`${date}T${time}`);
-  return Number.isNaN(candidate.getTime()) ? null : candidate;
+  return formatDateInput(candidate) === date && formatTimeInput(candidate) === time ? candidate : null;
 };
 
-export const validateActivityValues = (values) => {
+export const validateActivityValues = (values, existing) => {
   const activity = values.activity.trim();
   const locationName = values.locationName.trim();
 
   if (!activity || !locationName) {
     return 'Add an activity and a meetup spot so people know what they are saying yes to.';
+  }
+
+  if (!/^[1-9]\d{0,2}$/.test(values.guestLimit ?? 1) || Number(values.guestLimit) > 200) {
+    return 'Enter a whole number from 1 to 200 for guest places.';
   }
 
   if (!values.isUrgent) {
@@ -80,6 +82,9 @@ export const validateActivityValues = (values) => {
     if (!startTime) {
       return 'Use a valid date and time for your activity.';
     }
+    if (startTime.getTime() <= Date.now() && (existing?.date !== values.date || existing?.time !== values.time)) {
+      return 'Choose a future time or select Now.';
+    }
   }
 
   return null;
@@ -87,6 +92,9 @@ export const validateActivityValues = (values) => {
 
 const ActivityComposer = ({
   initialValues,
+  editing = false,
+  confirmed = 0,
+  notice,
   onSubmit,
   onCancel,
   submitting = false
@@ -103,7 +111,8 @@ const ActivityComposer = ({
   const updateField = (field, nextValue) => {
     setValues((current) => ({
       ...current,
-      [field]: nextValue
+      [field]: nextValue,
+      ...(field === 'time' || field === 'date' ? { isUrgent: false } : {})
     }));
     setError('');
   };
@@ -118,12 +127,14 @@ const ActivityComposer = ({
   };
 
   const applyTimeShortcut = (shortcut) => {
+    if (shortcut.key === 'now') return handleUrgentToggle(true);
     if (shortcut.value) {
       updateField('time', shortcut.value);
       return;
     }
 
     const base = new Date(Date.now() + shortcut.offsetMinutes * 60 * 1000);
+    updateField('date', formatDateInput(base));
     updateField('time', formatTimeInput(base));
   };
 
@@ -131,7 +142,7 @@ const ActivityComposer = ({
     setValues((current) => ({
       ...current,
       isUrgent: nextValue,
-      time: nextValue && !current.time ? 'Now' : current.time
+      ...(nextValue ? { date: formatDateInput(new Date()), time: '' } : {})
     }));
     setError('');
   };
@@ -140,32 +151,31 @@ const ActivityComposer = ({
     const nextValues = {
       ...values,
       activity: values.activity.trim(),
+      skillLevel: values.skillLevel.trim(),
+      details: values.details.trim(),
       locationName: values.locationName.trim()
     };
 
-    const validationError = validateActivityValues(nextValues);
+    const validationError = validateActivityValues(nextValues, editing ? initialValues : null);
     if (validationError) {
       setError(validationError);
       return;
     }
 
+    if (Number(values.guestLimit) < confirmed) {
+      setError(`You already have ${confirmed} confirmed guests.`);
+      return;
+    }
     onSubmit?.({
       ...nextValues,
+      guestLimit: Number(values.guestLimit),
       startTime: buildStartTime(nextValues)
     });
   };
 
   return (
     <View style={styles.container}>
-      <View style={styles.heroCard}>
-        <Text style={styles.eyebrow}>Post something spontaneous</Text>
-        <Text style={styles.title}>Who is free right now?</Text>
-        <Text style={styles.subtitle}>
-          Share a real activity, a real place, and the exact moment you want company.
-        </Text>
-      </View>
-
-      <Text style={styles.sectionTitle}>Pick the vibe</Text>
+      <Text style={styles.sectionTitle}>Activity type</Text>
       <View style={styles.chipRow}>
         {popularActivities.map((activity) => {
           const selected = selectedActivity === activity;
@@ -186,6 +196,7 @@ const ActivityComposer = ({
       <Text style={styles.label}>Activity name</Text>
       <TextInput
         testID="activity-name-input"
+        maxLength={80}
         style={styles.input}
         placeholder="Coffee on Southbank"
         value={values.activity}
@@ -196,6 +207,7 @@ const ActivityComposer = ({
       <Text style={styles.label}>Meetup spot</Text>
       <TextInput
         testID="location-name-input"
+        maxLength={120}
         style={styles.input}
         placeholder="Soho Coffee House"
         value={values.locationName}
@@ -203,11 +215,43 @@ const ActivityComposer = ({
         placeholderTextColor="#7A8B95"
       />
 
+      <Text style={styles.label}>Guest places</Text>
+      <TextInput
+        accessibilityLabel="Guest places"
+        style={styles.input}
+        keyboardType="number-pad"
+        value={String(values.guestLimit)}
+        onChangeText={(text) => updateField('guestLimit', text)}
+      />
+      <Text style={styles.urgentBody}>Choose 1–200 guests. Your place as host is separate.</Text>
+
+      <Text style={styles.label}>Skill level (optional)</Text>
+      <TextInput
+        accessibilityLabel="Skill level"
+        maxLength={60}
+        style={styles.input}
+        placeholder="All levels welcome"
+        placeholderTextColor="#617982"
+        value={values.skillLevel}
+        onChangeText={text => updateField('skillLevel', text)}
+      />
+      <Text style={styles.label}>Additional details (optional)</Text>
+      <TextInput
+        accessibilityLabel="Additional details"
+        maxLength={500}
+        multiline
+        style={[styles.input, styles.details]}
+        placeholder="What to bring or where to meet"
+        placeholderTextColor="#617982"
+        value={values.details}
+        onChangeText={text => updateField('details', text)}
+      />
+
       <View style={styles.urgentCard}>
         <View style={styles.urgentCopy}>
           <Text style={styles.urgentTitle}>Available now</Text>
           <Text style={styles.urgentBody}>
-            Turn this on when you want people to join soon, not after a week of planning.
+            Choose a date and time below to schedule this for later.
           </Text>
         </View>
         <Switch
@@ -265,7 +309,7 @@ const ActivityComposer = ({
           <TextInput
             testID="activity-time-input"
             style={styles.input}
-            placeholder="HH:MM or Now"
+            placeholder={values.isUrgent ? 'Now' : 'HH:MM'}
             value={values.time}
             onChangeText={(text) => updateField('time', text)}
             autoCapitalize="none"
@@ -292,6 +336,7 @@ const ActivityComposer = ({
         </View>
       ) : null}
 
+      {!!notice && <Text accessibilityRole="alert" style={styles.label}>{notice}</Text>}
       <View style={styles.actions}>
         <TouchableOpacity
           testID="cancel-activity-button"
@@ -308,7 +353,7 @@ const ActivityComposer = ({
           disabled={submitting}
         >
           <Text style={styles.primaryButtonText}>
-            {submitting ? 'Posting...' : 'Post activity'}
+            {editing ? (submitting ? 'Saving…' : 'Save changes') : (submitting ? 'Posting...' : 'Post activity')}
           </Text>
         </TouchableOpacity>
       </View>
@@ -317,31 +362,9 @@ const ActivityComposer = ({
 };
 
 const styles = StyleSheet.create({
+  details: { minHeight: 80, textAlignVertical: 'top' },
   container: {
     gap: 14
-  },
-  heroCard: {
-    borderRadius: 24,
-    padding: 20,
-    backgroundColor: '#062636'
-  },
-  eyebrow: {
-    color: '#20C9B3',
-    fontSize: 13,
-    fontWeight: '700',
-    letterSpacing: 1,
-    marginBottom: 8
-  },
-  title: {
-    color: '#F7FBFC',
-    fontSize: 28,
-    fontWeight: '800',
-    marginBottom: 10
-  },
-  subtitle: {
-    color: '#D0E6EA',
-    lineHeight: 22,
-    fontSize: 15
   },
   sectionTitle: {
     color: '#123247',

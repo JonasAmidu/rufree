@@ -8,27 +8,17 @@ import {
   increment,
   limit,
   onSnapshot,
+  or,
   orderBy,
   query,
-  updateDoc
+  runTransaction,
+  updateDoc,
+  where
 } from '@firebase/firestore';
+import { ensureActivityConversation } from './messaging.js';
 
-export const toDate = (value) => {
-  if (!value) {
-    return null;
-  }
-
-  if (typeof value.toDate === 'function') {
-    return value.toDate();
-  }
-
-  if (value instanceof Date) {
-    return value;
-  }
-
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-};
+import { guestLimitFor, hasOpenPlaces, toDate } from './planStatus.js';
+export { guestLimitFor, isPreviousPlan, toDate } from './planStatus.js';
 
 export const calculateDistanceKm = (pointA, pointB) => {
   if (!pointA || !pointB) {
@@ -101,7 +91,7 @@ const findActivityDistance = (activity, currentLocation, nearbyUsersById) => {
 
 export const enrichActivities = (
   activities,
-  { currentLocation = null, favoriteActivities = [], nearbyUsersById = {} } = {}
+  { currentLocation = null, favoriteActivities = [], nearbyUsersById = {}, now = Date.now() } = {}
 ) =>
   activities.map((activity) => {
     const likedBy = Array.isArray(activity.likedBy)
@@ -117,11 +107,10 @@ export const enrichActivities = (
 
     const startTime = toDate(activity.startTime);
     const availableUntil = toDate(activity.availableUntil);
-    const now = new Date();
     const distanceKm = findActivityDistance(activity, currentLocation, nearbyUsersById);
     const interestMatches = collectInterestMatches(activity, favoriteActivities);
     const hoursUntilStart = startTime
-      ? (startTime.getTime() - now.getTime()) / (1000 * 60 * 60)
+      ? (startTime.getTime() - now) / (1000 * 60 * 60)
       : null;
 
     return {
@@ -141,7 +130,7 @@ export const enrichActivities = (
       interestMatches,
       availableUntil,
       availableNow:
-        (activity.isUrgent && (!availableUntil || availableUntil.getTime() > now.getTime())) ||
+        (activity.isUrgent && (!availableUntil || availableUntil.getTime() > now)) ||
         (typeof hoursUntilStart === 'number' && hoursUntilStart >= -2 && hoursUntilStart <= 6)
     };
   });
@@ -153,6 +142,7 @@ export const filterActivities = (
   const normalizedSearch = searchText.trim().toLowerCase();
 
   return activities.filter((activity) => {
+    if (!hasOpenPlaces(activity)) return false;
     const withinRadius =
       typeof activity.distanceKm !== 'number' || activity.distanceKm <= radiusKm;
     const matchesSearch =
@@ -163,6 +153,11 @@ export const filterActivities = (
     return withinRadius && matchesSearch && matchesInterest && matchesAvailability;
   });
 };
+
+export const buildMyPlansQuery = (db, uid, pageSize = 50) =>
+  query(collection(db, 'posts'),
+    or(where('creatorId', '==', uid), where('interestedUsers', 'array-contains', uid)),
+    orderBy('startTime', 'desc'), limit(pageSize));
 
 export const fetchActivities = async (db, maxResults = 50) => {
   const postsQuery = query(collection(db, 'posts'), orderBy('createdAt', 'desc'), limit(maxResults));
@@ -191,14 +186,35 @@ export const subscribeToActivities = (db, onUpdate, onError, maxResults = 50) =>
   );
 };
 
-export const joinActivity = async (db, postId, userId) => {
-  const postRef = doc(db, 'posts', postId);
+export const joinActivity = (db, postId, userId, userProfile) =>
+  runTransaction(db, async transaction => {
+    const postRef = doc(db, 'posts', postId);
+    const snapshot = await transaction.get(postRef);
+    if (!snapshot.exists()) throw new Error('This plan no longer exists.');
+    const activity = { ...snapshot.data(), id: postId };
+    if (activity.cancelledAt) {
+      throw Object.assign(new Error('The host cancelled this plan.'), { code: 'plan/cancelled' });
+    }
+    if (activity.creatorId === userId) throw new Error('You are hosting this plan.');
 
-  await updateDoc(postRef, {
-    interestedUsers: arrayUnion(userId),
-    interestedCount: increment(1)
+    const guests = activity.interestedUsers || [];
+    const joined = guests.includes(userId);
+    if (!joined && guests.length >= guestLimitFor(activity)) {
+      throw Object.assign(new Error('This plan is full.'), { code: 'plan/full' });
+    }
+
+    // Both reads must precede writes. A failed chat creation must not reserve a place.
+    const thread = await ensureActivityConversation(db, {
+      activity, user: { uid: userId }, userProfile
+    }, transaction);
+    if (!joined) {
+      transaction.update(postRef, {
+        interestedUsers: [...guests, userId],
+        interestedCount: guests.length + 1
+      });
+    }
+    return thread;
   });
-};
 
 export const leaveActivity = async (db, postId, userId) => {
   const postRef = doc(db, 'posts', postId);

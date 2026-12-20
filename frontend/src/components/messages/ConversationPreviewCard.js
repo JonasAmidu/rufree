@@ -39,7 +39,7 @@ const ConversationPreviewCard = ({ thread, onPress }) => {
         </View>
 
         <View style={styles.contextRow}>
-          <View style={[styles.presenceBadge, thread.availableNow && styles.presenceBadgeActive]}>
+          {!thread.source && <View style={[styles.presenceBadge, thread.availableNow && styles.presenceBadgeActive]}>
             <Ionicons
               color={thread.availableNow ? '#0E8B7D' : '#6A7D89'}
               name={thread.availableNow ? 'flash' : 'time-outline'}
@@ -53,7 +53,7 @@ const ConversationPreviewCard = ({ thread, onPress }) => {
             >
               {presenceLabel}
             </Text>
-          </View>
+          </View>}
           {thread.activity ? (
             <Text numberOfLines={1} style={styles.activityText}>
               {thread.activity}
@@ -65,7 +65,7 @@ const ConversationPreviewCard = ({ thread, onPress }) => {
           {thread.lastMessage}
         </Text>
 
-        <View style={styles.footerRow}>
+        {thread.distanceLabel && <View style={styles.footerRow}>
           <Text numberOfLines={1} style={styles.metaText}>
             {thread.distanceLabel} away {thread.activity ? `• ${thread.activity}` : ''}
           </Text>
@@ -74,7 +74,7 @@ const ConversationPreviewCard = ({ thread, onPress }) => {
               <Text style={styles.unreadBadgeText}>{unreadCount}</Text>
             </View>
           ) : null}
-        </View>
+        </View>}
       </View>
     </TouchableOpacity>
   );
@@ -125,7 +125,7 @@ const styles = StyleSheet.create({
     fontWeight: '800'
   },
   timestamp: {
-    color: '#69808C',
+    color: '#526A76',
     fontSize: 12,
     fontWeight: '700'
   },
@@ -156,7 +156,7 @@ const styles = StyleSheet.create({
     color: '#0E8B7D'
   },
   activityText: {
-    color: '#F36A3D',
+    color: '#AD4220',
     flexShrink: 1,
     fontSize: 12,
     fontWeight: '700'

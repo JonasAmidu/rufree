@@ -63,7 +63,8 @@ const ProfileSetupScreen = ({ user, initialProfile, onProfileSaved }) => {
       photoUrl: photoUrl.trim(),
       favoriteActivities,
       updatedAt: serverTimestamp(),
-      createdAt: initialProfile?.createdAt || serverTimestamp()
+      // Sign-up may still be waiting for its server timestamp to resolve.
+      ...(!initialProfile ? { createdAt: serverTimestamp() } : {})
     };
 
     try {

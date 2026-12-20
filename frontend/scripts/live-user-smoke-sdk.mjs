@@ -1,3 +1,5 @@
+import { joinActivity } from '../src/utils/activityFeed.js';
+import { sendConversationMessage, buildMessagesQuery } from '../src/utils/messaging.js';
 import { initializeApp } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
@@ -7,15 +9,11 @@ import {
 } from 'firebase/auth';
 import {
   addDoc,
-  arrayUnion,
   collection,
   doc,
   getDoc,
   getDocs,
   getFirestore,
-  increment,
-  orderBy,
-  query,
   serverTimestamp,
   setDoc,
   updateDoc
@@ -91,6 +89,7 @@ const run = async () => {
     creatorId: host.uid,
     creatorName: host.displayName,
     creatorPhotoUrl: '',
+    guestLimit: 1,
     tags: ['coffee chats'],
     likedBy: [],
     likesCount: 0,
@@ -106,42 +105,21 @@ const run = async () => {
   });
   log('profile-update', { uid: guest.uid });
 
-  await updateDoc(doc(db, 'posts', activityRef.id), {
-    interestedUsers: arrayUnion(guest.uid),
-    interestedCount: increment(1)
-  });
+  const conversationId = await joinActivity(db, activityRef.id, guest.uid, guest);
   log('activity-join', { activityId: activityRef.id, uid: guest.uid });
-
-  const conversationId = `rc1_${activityRef.id}_${guest.uid}`.replace(/[^A-Za-z0-9_-]/g, '_');
-  await setDoc(doc(db, 'conversations', conversationId), {
-    activityId: activityRef.id,
-    activity: 'Coffee Chats',
-    participantIds: [host.uid, guest.uid],
-    participantNames: {
-      [host.uid]: host.displayName,
-      [guest.uid]: guest.displayName
-    },
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-    lastMessage: 'RC1 plan chat opened.',
-    lastMessageAt: serverTimestamp()
-  });
   log('conversation-create', { conversationId });
 
-  await addDoc(collection(db, 'conversations', conversationId, 'messages'), {
-    senderId: guest.uid,
-    senderName: guest.displayName,
-    text: 'RC1 validation message.',
-    createdAt: serverTimestamp()
-  });
-  await updateDoc(doc(db, 'conversations', conversationId), {
-    updatedAt: serverTimestamp(),
-    lastMessage: 'RC1 validation message.',
-    lastMessageAt: serverTimestamp()
+  await sendConversationMessage(db, conversationId, {
+    user: guest, text: 'RC1 validation message.'
   });
   log('message-send', { conversationId });
 
-  const messages = await getDocs(query(collection(db, 'conversations', conversationId, 'messages'), orderBy('createdAt', 'asc')));
+  await signInWithEmailAndPassword(auth, host.email, host.password);
+  const messages = await getDocs(buildMessagesQuery(db, conversationId));
+  if (messages.docs[0]?.data().text !== 'RC1 validation message.') {
+    throw new Error('The host did not receive the guest message.');
+  }
+  await signInWithEmailAndPassword(auth, guest.email, guest.password);
   log('message-read', { count: messages.size });
 
   await addDoc(collection(db, 'reports'), {

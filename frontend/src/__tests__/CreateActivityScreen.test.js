@@ -27,6 +27,22 @@ describe('CreateActivityScreen', () => {
     Alert.alert.mockRestore();
   });
 
+  it('offers one place besides the host by default and lets a host post doubles tennis', () => {
+    const onSubmit = jest.fn();
+    const { getByText, getByLabelText, getByTestId } = render(
+      <CreateActivityScreen user={{ uid: 'host' }} onSubmit={onSubmit} />
+    );
+    fireEvent.press(getByText('Tennis'));
+    fireEvent.changeText(getByTestId('location-name-input'), 'Court 2');
+    const places = getByLabelText('Guest places');
+    expect(places).toHaveDisplayValue('1');
+    fireEvent.changeText(places, '3');
+    fireEvent.press(getByText('Post activity'));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      activity: 'Tennis', guestLimit: 3
+    }));
+  });
+
   it('builds a payload that matches the shared activity model', () => {
     const payload = buildCreateActivityPayload(
       {
@@ -84,4 +100,29 @@ describe('CreateActivityScreen', () => {
       );
     });
   });
+});
+
+it('publishes optional skill level and meetup details with the activity', () => {
+  const onSubmit = jest.fn();
+  const screen = render(<CreateActivityScreen user={{ uid: 'host' }} onSubmit={onSubmit} />);
+  fireEvent.press(screen.getByText('Tennis'));
+  fireEvent.changeText(screen.getByTestId('location-name-input'), 'Park');
+  fireEvent.changeText(screen.getByLabelText('Skill level'), ' Intermediate ');
+  fireEvent.changeText(screen.getByLabelText('Additional details'), ' Bring a racket. ');
+  fireEvent.press(screen.getByText('Post activity'));
+  expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+    skillLevel: 'Intermediate', details: 'Bring a racket.'
+  }));
+});
+
+it('clears the published form before the next plan to prevent accidental reposts', async () => {
+  const post = jest.fn();
+  const screen = render(<CreateActivityScreen user={{ uid: 'host' }} onSubmit={post} />);
+  fireEvent.press(screen.getByText('Tennis'));
+  fireEvent.changeText(screen.getByTestId('location-name-input'), 'Court 1');
+  fireEvent.press(screen.getByText('Post activity'));
+  await screen.findByText('Activity posted');
+  expect(screen.getByTestId('activity-name-input')).toHaveDisplayValue('');
+  fireEvent.press(screen.getByText('Post activity'));
+  expect(post).toHaveBeenCalledTimes(1);
 });
