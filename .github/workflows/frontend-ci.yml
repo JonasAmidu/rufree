@@ -4,15 +4,22 @@ on:
   push:
     paths:
       - 'frontend/**'
+      - 'firebase.json'
+      - 'firestore.rules'
+      - 'firestore.indexes.json'
       - '.github/workflows/frontend-ci.yml'
   pull_request:
     paths:
       - 'frontend/**'
+      - 'firebase.json'
+      - 'firestore.rules'
+      - 'firestore.indexes.json'
       - '.github/workflows/frontend-ci.yml'
 
 jobs:
   test-frontend:
-    runs-on: ubuntu-latest
+    # Playwright 1.58 installs Chromium dependencies on Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: frontend
@@ -24,7 +31,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
@@ -36,3 +43,26 @@ jobs:
 
       - name: Run test suite
         run: npm run test:ci
+
+      - name: Set up Java for Firestore
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Prepare isolated browser build
+        env:
+          EXPO_PUBLIC_USE_EMULATORS: '1'
+        run: |
+          npx playwright install --with-deps chromium
+          npx expo export --platform web --output-dir dist-web/rufree
+
+      - name: Test concurrent joins, private chats and three browser sessions
+        working-directory: .
+        timeout-minutes: 10
+        run: |
+          python3 -m http.server 18083 --bind 127.0.0.1 --directory frontend/dist-web &
+          server=$!
+          trap 'kill "$server"' EXIT
+          npx --yes firebase-tools@15.40.0 emulators:exec --only firestore,auth --project demo-rufree \
+            "cd frontend && npm run test:plans && npm run test:browser"

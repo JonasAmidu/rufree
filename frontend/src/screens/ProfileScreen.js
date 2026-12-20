@@ -6,22 +6,8 @@ import ProfileMomentumCard from '../components/profile/ProfileMomentumCard';
 import ProfilePreviewCard from '../components/profile/ProfilePreviewCard';
 import ProfileStatGrid from '../components/profile/ProfileStatGrid';
 
-const toDate = (value) => {
-  if (!value) {
-    return null;
-  }
-
-  if (typeof value.toDate === 'function') {
-    return value.toDate();
-  }
-
-  if (value instanceof Date) {
-    return value;
-  }
-
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-};
+import { hasOpenPlaces } from '../utils/planStatus';
+import usePlanTime from '../utils/usePlanTime';
 
 const buildCompletionPercent = ({ displayName, bio, photoUrl, favoriteActivities, location }) => {
   const checks = [
@@ -41,6 +27,7 @@ const ProfileScreen = ({
   activities = [],
   nearbyCount = 0,
   onEditProfile,
+  onSettings,
   onSignOut,
   signingOut = false
 }) => {
@@ -55,6 +42,7 @@ const ProfileScreen = ({
     favoriteActivities
   };
 
+  const now = usePlanTime();
   const stats = useMemo(() => {
     const hostedActivities = activities.filter((activity) => activity.creatorId === user?.uid);
     const joinedActivities = activities.filter((activity) =>
@@ -63,10 +51,7 @@ const ProfileScreen = ({
     const likedActivities = activities.filter((activity) =>
       Array.isArray(activity.likedBy) ? activity.likedBy.includes(user?.uid) : false
     );
-    const upcomingHosted = hostedActivities.filter((activity) => {
-      const startTime = toDate(activity.startTime);
-      return startTime ? startTime.getTime() >= Date.now() : false;
-    });
+    const upcomingHosted = hostedActivities.filter(plan => hasOpenPlaces(plan, now));
 
     return {
       hostedCount: hostedActivities.length,
@@ -74,7 +59,7 @@ const ProfileScreen = ({
       likedCount: likedActivities.length,
       upcomingHostedCount: upcomingHosted.length
     };
-  }, [activities, user?.uid]);
+  }, [activities, user?.uid, now]);
 
   const completionPercent = buildCompletionPercent({
     displayName: profileIdentity.displayName,
@@ -92,10 +77,9 @@ const ProfileScreen = ({
     { label: 'Saved reactions', value: String(stats.likedCount) }
   ];
 
-  const availabilityLine =
-    stats.upcomingHostedCount > 0
-      ? `${stats.upcomingHostedCount} of your posted plans are still live for people to join.`
-      : 'No live hosted plans yet. Posting one nearby is the fastest way to activate your profile.';
+  const availabilityLine = stats.upcomingHostedCount
+    ? `${stats.upcomingHostedCount} ${stats.upcomingHostedCount === 1 ? 'plan' : 'plans'} open for guests.`
+    : 'No open plans. You can manage existing activities in My Plans.';
 
   return (
     <AppBackground style={styles.screen}>
@@ -118,6 +102,11 @@ const ProfileScreen = ({
               <Text style={styles.editButtonText}>Edit profile</Text>
             </Pressable>
 
+            {onSettings && (
+              <Pressable accessibilityRole="button" onPress={onSettings} style={styles.signOutButton}>
+                <Text style={styles.signOutButtonText}>Settings</Text>
+              </Pressable>
+            )}
             {onSignOut ? (
               <Pressable
                 testID="profile-sign-out-button"

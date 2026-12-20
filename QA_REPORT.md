@@ -1,4 +1,50 @@
-# RuFree QA Report
+# RuFree QA report
+
+## Local verification on 19 December 2026
+
+The local build passed the activity and messaging journeys. The previous June assessment describes a different build. Use the [local test instructions](README.md#testing-the-web-app-locally) to reproduce this run.
+
+| Check | Evidence |
+| --- | --- |
+| Jest and React Native Testing Library | 20 suites and 74 tests passed. The starting version passed 49 tests without exercising Home or Chat. |
+| Firestore emulator | All 13 tests passed using the app's Firebase functions and the tracked rules. |
+| Chromium | Three isolated sessions at 390 × 840 completed signup, setup, navigation, posting, joining, messaging, leaving, editing and cancellation with location permission pending. The browser test blocked external HTTP requests. |
+| Web export | Both builds passed. The local preview uses the demo project. The release bundle targets the configured Firebase project. |
+| Native exports | Expo packaged the Android and iOS release JavaScript bundles successfully. Neither was run on a device. |
+
+The browser screenshots show the [join confirmation](docs/qa/plan-joined.png), [host's full tennis plan](docs/qa/tennis-full.png) and [private chat](docs/qa/plan-chat.png) with disposable accounts.
+
+### Local responsiveness
+
+One Chromium run measured 234 ms from filling search to finding the matching plan, 425 ms from clicking Join to seeing confirmation and 414 ms from composing a reply to seeing it in the other session. These observations include Playwright and the local Firebase emulator. The script prints timings on each run. Production network latency, frame rate and a comparable pre-change baseline remain unmeasured.
+
+The three-tab test passed initially but timed out on repeat runs when the local machine ran out of swap space. The browser test now keeps the host online and alternates between two isolated guest sessions. It verifies that the guest can reopen the app and see the same reply before leaving. This run passed and measured 270 ms for search, 410 ms for confirmation and 290 ms for reply delivery. A sustained three-tab load test remains outstanding.
+
+### Release findings
+
+- **One guest place.** The original race admitted two guests. The revised transaction allowed one. A separate direct write from the other account failed at the rules boundary. The guest could leave and someone else could join.
+- **Private chat.** The first read of a missing conversation originally failed with permission denied. The two participants can now exchange messages, see the latest preview, keep read-only history after leaving and resume on rejoining. Another guest on the same plan could not read their conversation.
+- **My Plans.** Filling the last place removes a plan from discovery. Hosts and guests still see the plan in My Plans. The host can edit the meetup without restarting a live plan or displacing guests. Cancelling moves the plan to Previous and closes sending in the open chat.
+- **Scheduling.** Selecting Tomorrow previously posted an immediate plan if the time was blank. The form now requires a time and checks the local date. The Now shortcut restores today's date.
+- **Home.** A pending location prompt previously hid the whole feed. The screen now accepts searches independently of location. Home and the tabs share live feed and user data. Long lists render in windows, and a 200-guest plan initially renders four chat buttons.
+- **Rendering.** The original nearby heading measured 1.13 to 1 contrast. Both dark-background headings now pass the browser threshold of 3 to 1 for large text. Outgoing messages and inbox activity labels pass 4.5 to 1.
+- **Signup.** The walkthrough exposed a missing optional bio and a pending creation timestamp. Fresh users completed setup after both fixes.
+
+### Standards
+
+Review found three issues. Punctuation in a user ID could cause a valid join to fail. Conversation IDs now preserve punctuation that is valid in a document ID. The inbox now uses a windowed list, and the emulator and app use the same Firebase inbox query.
+
+### Spec
+
+Review found four gaps. The 51st conversation was unreachable, participation service errors looked like a closed chat, a lost-place warning could survive a reopening, and transaction tests alone could miss a rules regression. The updated checks cover all four. The emulator also verified recovery when an existing guest has no saved chat.
+
+### Remaining release checks
+
+Build the two My Plans indexes and verify the existing inbox index in the target project. Coordinate the app and rules release. Existing plans retain their previous 200-guest ceiling. New plans require a guest limit. The new build has not been deployed or tested with live accounts. Verify both native platforms on devices. Discovery still considers the latest 50 posts and up to 100 profiles, so users may miss older open plans in busy areas.
+
+---
+
+# Historical report from June 2026
 
 Generated: 2026-06-12 10:15 Europe/London
 

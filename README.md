@@ -1,6 +1,6 @@
 # RuFree
 
-RuFree is a React Native/Expo app for finding nearby people and activity-led plans in real time. The app uses Firebase Auth and Firestore, with profile discovery, live availability, nearby activity posts, and messaging-oriented screens.
+RuFree is a React Native/Expo app for finding nearby people and activity-led plans in real time. The app uses Firebase Auth and Firestore, with profile discovery, live availability, nearby activity posts, and private chats between hosts and confirmed guests.
 
 ## Current Status
 
@@ -15,7 +15,11 @@ RuFree is a React Native/Expo app for finding nearby people and activity-led pla
 - Optional bio and photo URL.
 - Live "I'm free now" availability toggle.
 - Nearby people and activity discovery with radius filters.
-- Activity posting with Firestore-compatible timestamps and counters.
+- Activity posting with a date and time, meetup spot, optional skill level and details. The host sets 1–200 guest places, defaulting to one besides the host.
+- Full plans disappear from Home and remain in My Plans for the host and confirmed guests. My Plans has Upcoming, Hosting, Joined and Previous views.
+- Hosts can edit plans without removing confirmed guests. Cancelled plans move to Previous and keep their chat history.
+- First-come joins with a private chat for each host and guest. Leaving reopens the place and makes that chat read-only until the same guest rejoins.
+- Settings and account controls are in Profile.
 - Interest matching and "available now" feed enrichment.
 - Firestore security rules for users, posts, reports, and blocks.
 
@@ -127,33 +131,51 @@ Security notes:
 - Public user profile writes do not include email.
 - Public profile/activity locations are rounded before being stored for discovery.
 - Post creation validates creator ownership, allowed fields, location shape, timestamps, tags, and initial counters.
-- Post updates are limited to one-user reaction/interested toggles.
+- Guests can only change their own reaction or attendance. Firestore rejects overbooking even when a client bypasses the app transaction. Hosts can change meetup details and capacity or cancel a plan. They cannot change another person's attendance.
+- The guest list and conversation creation commit together. Conversation creation and sending require the actual host and a current guest. The two participants retain read access after a guest leaves.
 - Reports can be created by signed-in users but are not readable from the client.
 - Blocks are owner-scoped.
 
 Before launch, audit existing Firestore user documents for legacy email/exact-location fields and clean them after taking a backup. For dense production markets, replace bounded client-side discovery reads with geospatial/backend-filtered queries.
 
-## Verification
+## Testing the web app locally
 
-Latest verification run:
+Use Node 22 or 24, a Java 21 runtime and Python 3. From the repo root, install the locked frontend dependencies and run the screen tests.
 
-```powershell
+```sh
 cd frontend
+npm ci
 npm run test:ci
-npm audit --audit-level=moderate
-npx expo-doctor
-npx expo export --platform web --output-dir dist-web
+npx playwright install chromium
+EXPO_PUBLIC_USE_EMULATORS=1 npx expo export --platform web --output-dir dist-web/rufree
+cd ..
 ```
 
-```powershell
-cd backend
-npm audit --audit-level=moderate
+In one terminal, serve only the demo export from the repo root.
+
+```sh
+python3 -m http.server 18083 --bind 127.0.0.1 --directory frontend/dist-web
 ```
 
-Expected current results:
+In a second terminal at the repo root, run both automated journeys. Firebase starts disposable Auth and Firestore emulators. The browser test uses three isolated Chromium sessions and blocks external HTTP requests.
 
-- Jest: 17 suites / 49 tests passing.
-- Frontend audit: 0 vulnerabilities.
-- Backend audit: 0 vulnerabilities.
-- Expo Doctor: 18/18 checks passing.
-- Web export: succeeds.
+```sh
+npx --yes firebase-tools@15.40.0 emulators:exec --only firestore,auth --project demo-rufree \
+  "cd frontend && npm run test:plans && npm run test:browser"
+```
+
+For manual testing, run the following command in place of the automated journey. Keep the static server running and open [the local preview](http://127.0.0.1:18083/rufree/) in separate browser profiles. Use throwaway credentials. Stopping the emulator discards the demo data.
+
+```sh
+npx --yes firebase-tools@15.40.0 emulators:start --only firestore,auth --project demo-rufree
+```
+
+## Rollout
+
+Build the two new `posts` indexes in `firestore.indexes.json` before releasing My Plans. They order hosted and joined plans by start time. The inbox uses the existing `conversations` index.
+
+Coordinate the app and Firestore rules release. An old client omits the required `guestLimit` on new posts, and old rules reject posts containing it. Existing posts without the field keep their original ceiling of 200. No backfill is required. A missing chat can be opened from an active plan in My Plans, or from Messages while the plan is among the latest 50 posts. Older saved conversations are paged separately.
+
+Home defaults to the Now filter. Turn it off to discover later plans. A spontaneous plan stays open for one hour. For scheduled plans without an end time, the app uses the original two-hour window after the start. Cancelled plans leave discovery immediately.
+
+The normal build uses the configured Firebase project. Keep `EXPO_PUBLIC_USE_EMULATORS` unset for release builds. The script `frontend/scripts/live-user-smoke-sdk.mjs` creates live accounts and documents. It is not part of the local test sequence. See [the QA report](QA_REPORT.md) for current evidence and limitations.

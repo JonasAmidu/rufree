@@ -1,7 +1,8 @@
-import React, { useMemo } from 'react';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useEffect, useMemo, useState } from 'react';
+import { onSnapshot } from '@firebase/firestore';
+import { FlatList, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import AppBackground from '../components/AppBackground';
-import MessageHeroCard from '../components/messages/MessageHeroCard';
+import { buildInboxQuery, buildPlanConversationId, openPlanThread } from '../utils/messaging';
 import ConversationPreviewCard from '../components/messages/ConversationPreviewCard';
 import EmptyMessagesState from '../components/messages/EmptyMessagesState';
 
@@ -69,97 +70,157 @@ const formatWindowLabel = (value) => {
   return date ? date.toLocaleString() : '';
 };
 
-export const buildThreadsFromActivities = (activities = [], user = null) =>
-  activities
-    .filter((activity) => {
-      const interestedUsers = Array.isArray(activity.interestedUsers) ? activity.interestedUsers : [];
-      return activity.creatorId === user?.uid || interestedUsers.includes(user?.uid);
-    })
-    .map((activity) => {
-      const isHost = activity.creatorId === user?.uid;
-      const interestedUsers = Array.isArray(activity.interestedUsers) ? activity.interestedUsers : [];
-      const participantCount = new Set([activity.creatorId, ...interestedUsers].filter(Boolean)).size;
+export const buildThreadsFromActivities = (activities = [], user, allUsers = []) => {
+  const names = new Map(allUsers.map(person => [person.uid, person.displayName]));
+  return activities.flatMap(plan => {
+    if ('cancelledAt' in plan) return [];
+    const hosting = plan.creatorId === user?.uid;
+    const guests = new Set(plan.interestedUsers || []);
+    guests.delete(plan.creatorId);
+    return [...guests].filter(id => hosting || id === user?.uid).map(guestId => ({
+      id: buildPlanConversationId(plan.id, guestId),
+      source: 'activity',
+      plan,
+      guestId,
+      name: (hosting ? names.get(guestId) : plan.creatorName) || 'RuFree user',
+      activity: plan.activity || 'Nearby activity',
+      lastActiveLabel: 'New',
+      lastMessage: 'Start a private chat about this plan.'
+    }));
+  });
+};
 
-      return {
-        id: activity.id,
-        source: 'activity',
-        name: isHost ? `${participantCount} plan participant${participantCount === 1 ? '' : 's'}` : activity.creatorName || 'RuFree user',
-        activity: activity.activity || 'Nearby activity',
-        availableNow: Boolean(activity.availableNow || activity.isUrgent),
-        distanceLabel: activity.distanceLabel || 'Nearby',
-        lastActiveLabel: 'Live plan',
-        lastMessage: isHost
-          ? 'You are hosting this plan. Check who has joined and keep the meetup details clear.'
-          : `You joined ${activity.creatorName || 'a RuFree user'} for this plan. Confirm details before heading out.`,
-        nextWindow: formatWindowLabel(activity.startTime),
-        unreadCount: 0
-      };
-    });
-
-export const buildThreadsFromConversations = (conversations = [], user = null) =>
-  conversations.map((conversation) => {
-    const participantNames = conversation.participantNames || {};
-    const otherNames = Object.entries(participantNames)
-      .filter(([participantId]) => participantId !== user?.uid)
-      .map(([, name]) => name)
-      .filter(Boolean);
-
+export const buildThreadsFromConversations = (conversations = [], user) =>
+  conversations.map(conversation => {
+    const [hostId, guestId] = conversation.participantIds || Object.keys(conversation.participantNames || {});
+    const otherId = hostId === user?.uid ? guestId : hostId;
     return {
       id: conversation.id,
       conversationId: conversation.id,
+      activityId: conversation.activityId,
+      guestId,
       source: 'conversation',
-      name: otherNames.join(', ') || conversation.activity || 'RuFree plan',
+      name: conversation.participantNames?.[otherId] || 'RuFree user',
       activity: conversation.activity || 'Nearby activity',
-      availableNow: true,
-      distanceLabel: 'Plan chat',
-      lastActiveLabel: conversation.lastMessageAt ? 'Recent' : 'New',
-      lastMessage: conversation.lastMessage || 'No messages yet. Keep the plan clear and lightweight.',
-      nextWindow: '',
-      unreadCount: 0
+      lastActiveLabel: formatWindowLabel(conversation.lastMessageAt) || 'New',
+      lastMessage: conversation.lastMessage || 'Start a private chat about this plan.'
     };
   });
 
+export const PlanInbox = ({ db, user, ...props }) => {
+  const [count, setCount] = useState(50);
+  const [attempt, setAttempt] = useState(0);
+  const [status, setStatus] = useState('loading');
+  const [conversations, setConversations] = useState([]);
+  const [hasMore, setHasMore] = useState(false);
+
+  useEffect(() => onSnapshot(
+    buildInboxQuery(db, user.uid, count + 1),
+    snapshot => {
+      setConversations(snapshot.docs.slice(0, count).map(item => ({ ...item.data(), id: item.id })));
+      setHasMore(snapshot.docs.length > count);
+      setStatus('ready');
+    },
+    () => setStatus('error')
+  ), [db, user.uid, count, attempt]);
+
+  return (
+    <MessagesScreen
+      {...props}
+      db={db}
+      user={user}
+      conversations={conversations}
+      inboxStatus={status}
+      onRetry={() => setAttempt(n => n + 1)}
+      onLoadMore={hasMore ? () => setCount(n => n + 50) : null}
+    />
+  );
+};
+
 const MessagesScreen = ({
-  threads = [],
-  onOpenThread,
-  onFindPeople
+  db, userProfile, inboxStatus, onRetry, onLoadMore, threads: suppliedThreads,
+  activities, conversations, user, allUsers, onOpenThread, onFindPeople
 }) => {
-  const metrics = useMemo(() => buildMessageMetrics(threads), [threads]);
-  const hasThreads = threads.length > 0;
+  const threads = useMemo(() => {
+    if (suppliedThreads) return suppliedThreads;
+    const titles = new Map(activities?.map(plan => [plan.id, plan.activity]));
+    const saved = buildThreadsFromConversations(conversations, user).map(thread => ({
+      ...thread, activity: titles.get(thread.activityId) || thread.activity
+    }));
+    // A chat outside the loaded page is not necessarily missing.
+    if (onLoadMore) return saved;
+    const known = new Set(saved.map(t => buildPlanConversationId(t.activityId, t.guestId)));
+    const missing = buildThreadsFromActivities(activities, user, allUsers).filter(t => !known.has(t.id));
+    return [...saved, ...missing];
+  }, [suppliedThreads, conversations, activities, user, allUsers, onLoadMore]);
+  const [opening, setOpening] = useState(false);
+  const [openError, setOpenError] = useState(false);
+
+  const openThread = async thread => {
+    if (opening) return;
+    setOpenError(false);
+    if (!thread.plan) {
+      onOpenThread?.(thread);
+      return;
+    }
+    setOpening(true);
+    try {
+      onOpenThread({ ...thread, ...await openPlanThread(db, thread, user, userProfile) });
+    } catch {
+      setOpenError(true);
+    } finally {
+      setOpening(false);
+    }
+  };
+
+  const header = (
+    <View style={styles.header}>
+      <View style={styles.header}>
+        <Text style={styles.eyebrow}>Messages</Text>
+        <Text style={styles.title}>Chats start from real plans.</Text>
+        <Text style={styles.subtitle}>
+          Each guest has a private chat with the host after joining.
+        </Text>
+      </View>
+
+      <View style={styles.sectionHeader}>
+        <Text style={styles.sectionTitle}>Your plans</Text>
+        <Text style={styles.sectionCaption}>Fast replies for meetups happening nearby.</Text>
+      </View>
+
+      {opening && <Text style={styles.sectionCaption}>Opening chat…</Text>}
+      {openError && <Text accessibilityRole="alert" style={styles.sectionTitle}>
+        Couldn’t open chat. Tap the conversation to retry.
+      </Text>}
+    </View>
+  );
 
   return (
     <AppBackground>
-      <ScrollView contentContainerStyle={styles.container} style={styles.screen}>
-        <View style={styles.header}>
-          <Text style={styles.eyebrow}>Messages</Text>
-          <Text style={styles.title}>Chats start from real plans.</Text>
-          <Text style={styles.subtitle}>
-            Join or post an activity to open a nearby conversation.
-          </Text>
-        </View>
-
-        <MessageHeroCard
-          activityMatches={metrics.activityMatches}
-          availableNowCount={metrics.availableNowCount}
-          unreadCount={metrics.unreadCount}
-        />
-
-        <View style={styles.sectionHeader}>
-          <Text style={styles.sectionTitle}>Your plans</Text>
-          <Text style={styles.sectionCaption}>Fast replies for meetups happening nearby.</Text>
-        </View>
-
-        {hasThreads ? (
-          <View style={styles.threadList}>
-            {threads.map((thread) => (
-              <ConversationPreviewCard key={thread.id} onPress={onOpenThread} thread={thread} />
-            ))}
-          </View>
-        ) : (
-          <EmptyMessagesState onPrimaryAction={onFindPeople} />
-        )}
-
-      </ScrollView>
+      <FlatList
+        contentContainerStyle={styles.container}
+        style={styles.screen}
+        data={inboxStatus === 'error' || inboxStatus === 'loading' ? [] : threads}
+        keyExtractor={thread => thread.id}
+        renderItem={({ item }) => <ConversationPreviewCard onPress={openThread} thread={item} />}
+        ListHeaderComponent={header}
+        ListEmptyComponent={
+          inboxStatus === 'error' ? (
+            <TouchableOpacity accessibilityRole="button" onPress={onRetry}>
+              <Text style={styles.sectionTitle}>Couldn’t load chats. Tap to retry.</Text>
+            </TouchableOpacity>
+          ) : inboxStatus === 'loading' ? (
+            <Text style={styles.sectionCaption}>Loading conversations…</Text>
+          ) : (
+            <EmptyMessagesState onPrimaryAction={onFindPeople} />
+          )
+        }
+        ListFooterComponent={onLoadMore && inboxStatus !== 'error' ? (
+          <TouchableOpacity accessibilityRole="button" onPress={onLoadMore}>
+            <Text style={styles.sectionTitle}>Load earlier chats</Text>
+          </TouchableOpacity>
+        ) : null}
+      />
     </AppBackground>
   );
 };

@@ -4,12 +4,10 @@ import {
   enrichActivities,
   fetchActivities,
   filterActivities,
-  joinActivity,
   leaveActivity
 } from '../utils/activityFeed';
 import {
   arrayRemove,
-  arrayUnion,
   collection,
   doc,
   getDocs,
@@ -153,20 +151,6 @@ describe('fetchActivities', () => {
     expect(results).toHaveLength(1);
     expect(results[0].id).toBe('post-1');
     expect(results[0].interestMatches).toEqual(['Coffee Chats']);
-  });
-
-  it('joins an activity with lightweight presence', async () => {
-    updateDoc.mockResolvedValue();
-
-    await joinActivity({ name: 'db-instance' }, 'post-1', 'user-42');
-
-    expect(doc).toHaveBeenCalledWith({ name: 'db-instance' }, 'posts', 'post-1');
-    expect(arrayUnion).toHaveBeenCalledWith('user-42');
-    expect(increment).toHaveBeenCalledWith(1);
-    expect(updateDoc).toHaveBeenCalledWith('post-doc', {
-      interestedUsers: { type: 'union', value: 'user-42' },
-      interestedCount: { type: 'increment', value: 1 }
-    });
   });
 
   it('leaves an activity and reduces lightweight presence', async () => {
